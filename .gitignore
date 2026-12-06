@@ -1,0 +1,19 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 本地运行数据
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# 编辑器/系统
+.DS_Store
+*.swp

@@ -1,0 +1,29 @@
+services:
+  fin-dw:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fin-dw-red-invoice:1.0.0
+    container_name: fin-dw-red-invoice
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库文件放在挂载卷中，容器重建后数据保留
+      FIN_DW_DB: /data/fin_dw.sqlite
+    volumes:
+      - fin-dw-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      start_period: 5s
+      retries: 6
+
+volumes:
+  fin-dw-data:
+    name: fin-dw-red-invoice-data
