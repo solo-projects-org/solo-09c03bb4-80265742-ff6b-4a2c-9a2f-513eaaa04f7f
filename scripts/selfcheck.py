@@ -7,7 +7,9 @@
 
 覆盖：蓝票录入、乱序报送与补录重算、最大余数拆分与同余项目号升序、
 序号冲突/红票号重复/累计超冲退回且数据不变、按红票号更正后后续分项更新、
-HTTP 并发报送不超冲、同序号并发只有一张成功、查询快照恒等式与 422/404。
+HTTP 并发报送不超冲、同序号并发只有一张成功、查询快照恒等式与 422/404，
+以及晚到红票的已入账登记、重算差异闸门（changed/missing）、确认清单完全相符校验、
+确认后票据/分项/登记一起更新与移除分项登记注销。
 
 退出码 0 表示全部通过，非 0 表示有失败项。
 """
@@ -279,6 +281,85 @@ def main() -> int:
     status, listing = call("GET", "/api/blue-invoices")
     check("蓝票列表 200 且包含本次数据",
           status == 200 and any(r["blue_no"] == blue_no for r in listing), f"status={status}")
+
+    print("[9] 晚到红票：已入账登记 / 差异闸门 / 确认清单 / 移除注销")
+    book_blue = f"BOOK-{RUN}"
+    call("POST", "/api/blue-invoices", {"blue_no": book_blue, "items": [
+        {"project_no": "P1", "amount_cents": 400},
+        {"project_no": "P2", "amount_cents": 300},
+        {"project_no": "P3", "amount_cents": 300}]})
+    status, body = call("POST", "/api/red-invoices", {
+        "red_no": f"BR1-{RUN}", "blue_no": book_blue, "seq": 1, "amount_cents": 100})
+    check("登记场景红票 100 拆分 [40,30,30]", status == 201
+          and [split_of(reds_of(body)[f"BR1-{RUN}"])[p]["allocated_cents"] for p in ("P1", "P2", "P3")] == [40, 30, 30],
+          str(body)[:200])
+
+    status, body = call("PUT", f"/api/red-invoices/BR1-{RUN}/bookings/P1", {"booked_cents": 40})
+    check("登记 P1=40 成功", status == 200 and body["booked_items"][0]["booked_cents"] == 40,
+          f"{status} {body}")
+    status, _ = call("PUT", f"/api/red-invoices/BR1-{RUN}/bookings/P2", {"booked_cents": 30})
+    check("登记 P2=30 成功", status == 200, f"status={status}")
+    status, body = call("PUT", f"/api/red-invoices/BR1-{RUN}/bookings/P3", {"booked_cents": 99})
+    check("登记额与现行拆分不符 -> 409 BOOKING_AMOUNT_MISMATCH",
+          status == 409 and body["error"]["code"] == "BOOKING_AMOUNT_MISMATCH"
+          and body["error"]["details"]["current_allocated_cents"] == 30,
+          f"{status} {body}")
+    status, body = call("PUT", f"/api/red-invoices/BR1-{RUN}/bookings/NOPE", {"booked_cents": 1})
+    check("登记不存在的项目 -> 404 BOOKING_ITEM_NOT_FOUND",
+          status == 404 and body["error"]["code"] == "BOOKING_ITEM_NOT_FOUND", f"{status}")
+    status, before_book = call("GET", f"/api/blue-invoices/{book_blue}")
+    status, body = call("PUT", f"/api/red-invoices/BR1-{RUN}", {"amount_cents": 101})
+    check("重算改变已登记分项且未确认 -> 409 BOOKING_DIFF_PENDING",
+          status == 409 and body["error"]["code"] == "BOOKING_DIFF_PENDING", f"{status} {body}")
+    diffs = body["error"]["details"]["diffs"]
+    check("差异清单精确为 P1 40->41 changed（未变/未登记分项不出现）",
+          diffs == [{"red_no": f"BR1-{RUN}", "project_no": "P1",
+                     "old_amount_cents": 40, "new_amount_cents": 41, "status": "changed"}],
+          str(diffs))
+    status, after_book = call("GET", f"/api/blue-invoices/{book_blue}")
+    check("退回后继续供原数据（快照逐字段不变）", after_book == before_book, "snapshot changed")
+
+    status, body = call("PUT", f"/api/red-invoices/BR1-{RUN}", {
+        "amount_cents": 101,
+        "confirmations": [{"red_no": f"BR1-{RUN}", "project_no": "P1",
+                           "old_amount_cents": 40, "new_amount_cents": 99}]})
+    check("确认清单金额对不上 -> 409 CONFIRMATION_MISMATCH（附 expected_diffs）",
+          status == 409 and body["error"]["code"] == "CONFIRMATION_MISMATCH"
+          and body["error"]["details"]["expected_diffs"] == diffs, f"{status} {body}")
+    status, body = call("PUT", f"/api/red-invoices/BR1-{RUN}",
+                        {"amount_cents": 101, "confirmations": diffs})
+    check("带权威差异确认 -> 200，票据/分项/登记一起更新", status == 200, f"{status} {body}")
+    red1 = reds_of(body)[f"BR1-{RUN}"]
+    check("确认后拆分 [41,30,30]，P1 登记更新为 41、P2 保留 30",
+          [split_of(red1)[p]["allocated_cents"] for p in ("P1", "P2", "P3")] == [41, 30, 30]
+          and {b["project_no"]: b["booked_cents"] for b in red1["booked_items"]} == {"P1": 41, "P2": 30},
+          str(red1))
+
+    # 移除分项标 missing，确认后注销登记
+    rep_blue = f"REP-{RUN}"
+    call("POST", "/api/blue-invoices", {"blue_no": rep_blue, "items": [
+        {"project_no": "P1", "amount_cents": 500}, {"project_no": "P2", "amount_cents": 500}]})
+    call("POST", "/api/red-invoices", {
+        "red_no": f"BRR-{RUN}", "blue_no": rep_blue, "seq": 1, "amount_cents": 200})
+    call("PUT", f"/api/red-invoices/BRR-{RUN}/bookings/P1", {"booked_cents": 100})
+    call("PUT", f"/api/red-invoices/BRR-{RUN}/bookings/P2", {"booked_cents": 100})
+    status, body = call("PUT", f"/api/blue-invoices/{rep_blue}",
+                        {"items": [{"project_no": "P1", "amount_cents": 1000}]})
+    check("蓝票替换移除 P2 -> 409 且差异含 missing",
+          status == 409 and body["error"]["code"] == "BOOKING_DIFF_PENDING"
+          and any(d["status"] == "missing" and d["project_no"] == "P2"
+                  and d["new_amount_cents"] is None for d in body["error"]["details"]["diffs"]),
+          f"{status} {body}")
+    rep_diffs = body["error"]["details"]["diffs"]
+    status, body = call("PUT", f"/api/blue-invoices/{rep_blue}",
+                        {"items": [{"project_no": "P1", "amount_cents": 1000}],
+                         "confirmations": rep_diffs})
+    check("确认替换 -> 200，移除分项登记同步注销", status == 200, f"{status} {body}")
+    redr = reds_of(body)[f"BRR-{RUN}"]
+    check("替换后仅 P1=200，登记只剩 P1",
+          [i["project_no"] for i in redr["split_items"]] == ["P1"]
+          and {b["project_no"] for b in redr["booked_items"]} == {"P1"}
+          and redr["booked_items"][0]["booked_cents"] == 200, str(redr))
 
     print(f"\n==== 自检结果: {passed} 通过, {failed} 失败 ====")
     if failures:

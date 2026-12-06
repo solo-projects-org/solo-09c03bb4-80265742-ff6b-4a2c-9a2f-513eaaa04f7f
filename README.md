@@ -9,7 +9,12 @@
 - 每张红票**先向下取整**，差额按**余数从大到小**补一分，**同余按项目号升序**；
 - 支持**补录早开的红票**、**按红票号更正金额**，该蓝票全部后续分项自动重算；
 - **序号冲突**或**累计冲减超过蓝票金额**一律 `409` 退回，事务回滚，查询仍返回上一个已提交结果；
+- **晚到红票/已入账登记**：按红票号+项目号登记数仓已入账冲减额，**登记额必须与现行拆分额相符**；
+  重算（补报/更正/换蓝票项目）改变已登记分项时先整体退回，列出红票号、项目号、旧/新金额
+  （移除分项标 `missing`）；财务带与差异**完全相符**的确认清单重报，票据、拆分明细、登记额才一起更新，
+  确认移除的分项同步注销登记；
 - 进程写锁 + SQLite `BEGIN IMMEDIATE` + 唯一约束，**并发报送也不会超冲**；
+  登记差异闸门同样按每个请求**实际提交时**的已提交状态核对；
 - `GET /api/blue-invoices/{blue_no}` 一次返回**逐张红票的项目明细**与**各项目余额**，
   二者取自同一个已提交快照（WAL 读事务），补报期间查询不阻塞、不错配。
 
@@ -225,6 +230,75 @@ python3 scripts/selfcheck.py http://127.0.0.1:8000   # 仅用标准库 + 服务�
 # 或 bash scripts/demo.sh                              # 人类可读的 curl 演示
 ```
 
+### 3.8 晚到红票：已入账登记、差异闸门与确认清单
+
+背景：红票拆分项已经被数仓入账后，一张晚到的红票（补报/更正/换蓝票项目）可能改变
+已经入账的分项冲减额。系统用「已入账登记」锁住这些分项，任何重算都要先过差异闸门。
+
+```bash
+# (1) 登记已入账冲减额：按红票号 + 项目号，金额必须等于现行拆分额（upsert，可重复登记）
+curl -sS -X PUT http://localhost:8000/api/red-invoices/RED-DEMO-001/bookings/P01 \
+  -H 'Content-Type: application/json' -d '{"booked_cents": 4938}' | python3 -m json.tool
+# → 200，返回该红票全部登记分项，每项带 booked_cents 与 current_allocated_cents 便于对照
+
+# 登记额与现行拆分不符 → 409 BOOKING_AMOUNT_MISMATCH（不写入）
+curl -sS -i -X PUT http://localhost:8000/api/red-invoices/RED-DEMO-001/bookings/P03 \
+  -H 'Content-Type: application/json' -d '{"booked_cents": 9999}'
+# 红票不存在 → 404 RED_NOT_FOUND；红票在但该项目不在现行拆分中 → 404 BOOKING_ITEM_NOT_FOUND
+
+# (2) 查询某张红票的全部已入账登记
+curl -sS http://localhost:8000/api/red-invoices/RED-DEMO-001/bookings | python3 -m json.tool
+# 红票详情 GET /api/red-invoices/{red_no} 与蓝票快照里每张红票也都带 booked_items
+
+# (3) 重算改变已登记分项（如更正金额 12346 -> 12347），未带确认 → 409 整体退回
+curl -sS -i -X PUT http://localhost:8000/api/red-invoices/RED-DEMO-001 \
+  -H 'Content-Type: application/json' -d '{"amount_cents": 12347}'
+# HTTP/1.1 409  code=BOOKING_DIFF_PENDING，details.diffs 为权威差异清单：
+# [{"red_no":"RED-DEMO-001","project_no":"P01",
+#   "old_amount_cents":4938,"new_amount_cents":4939,"status":"changed"}]
+#   · status="changed"  → 金额变更，给出旧/新金额
+#   · status="missing"  → 该分项在新拆分中被移除，new_amount_cents 为 null
+# 未登记的分项、以及登记了但金额没变的分项都不会出现在差异里；整个请求回滚，查询仍供旧数据。
+
+# (4) 财务核对后，把 diffs 原样作为 confirmations 重报（清单必须与本次重算差异完全相符）
+curl -sS -X PUT http://localhost:8000/api/red-invoices/RED-DEMO-001 \
+  -H 'Content-Type: application/json' -d '{
+    "amount_cents": 12347,
+    "confirmations": [
+      {"red_no":"RED-DEMO-001","project_no":"P01",
+       "old_amount_cents":4938,"new_amount_cents":4939}
+    ]
+  }' | python3 -m json.tool
+# → 200：红票金额、red_allocations 拆分、booking_registrations 登记额在同一事务一起更新；
+#   差异里 status=missing 的分项，其登记在同一事务被注销。
+# 清单数量/键/旧新金额任一对不上 → 409 CONFIRMATION_MISMATCH，details.expected_diffs 附权威差异。
+```
+
+补报红票（`POST /api/red-invoices`）与替换蓝票项目（`PUT /api/blue-invoices/{blue_no}`）
+的请求体同样支持可选 `confirmations`，语义完全一致：
+
+```bash
+# 补报晚到红票时携带确认清单
+curl -sS -X POST http://localhost:8000/api/red-invoices \
+  -H 'Content-Type: application/json' -d '{
+    "red_no":"RED-LATE","blue_no":"BLUE-DEMO-001","seq":4,"amount_cents":100,
+    "confirmations":[{"red_no":"RED-DEMO-002","project_no":"P02",
+                      "old_amount_cents":7000,"new_amount_cents":6999}]
+  }'
+
+# 换蓝票项目（可能产生 missing）时携带确认清单
+curl -sS -X PUT http://localhost:8000/api/blue-invoices/BLUE-DEMO-001 \
+  -H 'Content-Type: application/json' -d '{
+    "items":[{"project_no":"P01","amount_cents":40000}],
+    "confirmations":[{"red_no":"RED-DEMO-001","project_no":"P02",
+                      "old_amount_cents":4321,"new_amount_cents":null}]
+  }'
+```
+
+> 严格语义：存在差异时，显式空清单 `[]` 也算确认不符（`CONFIRMATION_MISMATCH`）；
+> 已无差异时不应再提交非空清单。未带 `confirmations` 字段（`null`）才表示「暂不确认」，
+> 此时有差异就返回 `BOOKING_DIFF_PENDING`。已登记分项未变的重算不需要确认，照常入仓。
+
 ---
 
 ## 4. API 一览
@@ -236,15 +310,26 @@ python3 scripts/selfcheck.py http://127.0.0.1:8000   # 仅用标准库 + 服务�
 | PUT | `/api/blue-invoices/{blue_no}` | 整体替换蓝票项目并重算 | 200 | 404；409 超冲回滚；400/422 |
 | GET | `/api/blue-invoices` | 蓝票汇总列表 | 200 | — |
 | GET | `/api/blue-invoices/{blue_no}` | 蓝票快照：逐红票明细+项目余额 | 200 | 404 `BLUE_NOT_FOUND` |
-| POST | `/api/red-invoices` | 报送红票（red_no/blue_no/seq/amount_cents） | 201 | 404；409 `RED_NO_CONFLICT`/`SEQ_CONFLICT`/`CUMULATIVE_OFFSET_EXCEEDED`；422 |
-| PUT | `/api/red-invoices/{red_no}` | 按红票号更正冲减额并重算 | 200 | 404 `RED_NOT_FOUND`；409 超冲回滚；422 |
-| GET | `/api/red-invoices/{red_no}` | 单张红票拆分 | 200 | 404 `RED_NOT_FOUND` |
+| POST | `/api/red-invoices` | 报送红票（red_no/blue_no/seq/amount_cents，可选 confirmations） | 201 | 404；409 `RED_NO_CONFLICT`/`SEQ_CONFLICT`/`CUMULATIVE_OFFSET_EXCEEDED`/`BOOKING_DIFF_PENDING`/`CONFIRMATION_MISMATCH`；422 |
+| PUT | `/api/red-invoices/{red_no}` | 按红票号更正冲减额并重算（可选 confirmations） | 200 | 404 `RED_NOT_FOUND`；409 超冲/登记差异回滚；422 |
+| GET | `/api/red-invoices/{red_no}` | 单张红票拆分 + 已入账登记 | 200 | 404 `RED_NOT_FOUND` |
+| PUT | `/api/red-invoices/{red_no}/bookings/{project_no}` | 登记/更新已入账冲减额（须与现行拆分额相符） | 200 | 404 `RED_NOT_FOUND`/`BOOKING_ITEM_NOT_FOUND`；409 `BOOKING_AMOUNT_MISMATCH`；422 |
+| GET | `/api/red-invoices/{red_no}/bookings` | 该红票的已入账登记列表 | 200 | 404 `RED_NOT_FOUND` |
 
 错误体统一为：
 
 ```json
 {"error": {"code": "SEQ_CONFLICT", "message": "…", "details": { … }}}
 ```
+
+登记相关错误码：
+
+| code | 状态码 | 触发场景 | details 关键字段 |
+|---|---|---|---|
+| `BOOKING_AMOUNT_MISMATCH` | 409 | 登记额不等于现行拆分额 | `booked_cents` / `current_allocated_cents` |
+| `BOOKING_ITEM_NOT_FOUND` | 404 | 红票现行拆分中没有该项目 | `red_no` / `project_no` |
+| `BOOKING_DIFF_PENDING` | 409 | 重算改变已登记分项且未带确认 | `diffs[]`（red_no/project_no/old_amount_cents/new_amount_cents/status） |
+| `CONFIRMATION_MISMATCH` | 409 | 确认清单与本次重算差异不完全相符 | `reason` / `expected_diffs[]` |
 
 请求校验失败（金额不是整数分、序号非正、缺字段等）返回 FastAPI 标准 `422`。
 
@@ -260,33 +345,48 @@ red_invoices(red_no PK, blue_no FK, seq, amount_cents, created_at, updated_at,
 red_allocations(red_no FK, blue_no FK, project_no, item_sort,
                 base_cents, remainder_cents, bonus_cents, allocated_cents,
                 PK(red_no, project_no))     -- 重算结果落库，可审计取整过程
+booking_registrations(red_no FK, blue_no FK, project_no, booked_cents,
+                      created_at, updated_at, PK(red_no, project_no))
+                -- 数仓已入账登记；登记额服务层强制等于登记时点的 allocated_cents
 ```
 
 - **重算策略**：任何红票新增/更正或蓝票明细替换，都在同一事务内
-  删除该蓝票旧 `red_allocations`，按 `seq` 升序用最新剩余权重重算全部红票，
-  并把 `blue_invoices.revision + 1`。因此补录/更正后「后续分项随之更新」是确定性的全量结果。
+  先在**内存中**按 `seq` 升序用最新剩余权重重算全部红票，再删除该蓝票旧 `red_allocations`
+  并落新结果，同时把 `blue_invoices.revision + 1`。因此补录/更正后「后续分项随之更新」是确定性的全量结果。
+- **已入账登记闸门（晚到红票）**：重算结果落库前，用内存中的新分项与 `booking_registrations`
+  逐项比对——已登记分项金额未变则照常入仓；金额改变生成 `changed` 差异，分项消失生成 `missing`
+  差异（`new_amount_cents=null`）。存在差异且请求未带 `confirmations` 时抛 `BOOKING_DIFF_PENDING`
+  回滚；带了清单则校验其与差异在**分项键集合、数量、旧/新金额上完全相等**（缺失/多余/金额错均
+  `CONFIRMATION_MISMATCH` 回滚）。校验通过后才在同一事务内更新分项，并把登记额更新为新值、
+  把 `missing` 分项的登记删除。因此「票据、拆分明细、登记额一起更新，移除即注销」是原子的。
+- **登记不变量**：任意已提交快照中，每条登记的 `booked_cents` 都等于该红票该项目的现行
+  `allocated_cents`；登记接口本身也拒绝任何不相等的写入（`BOOKING_AMOUNT_MISMATCH`）。
 - **原子退回**：序号/红票号冲突在写入前显式检查，数据库还有 `UNIQUE` 兜底；
   累计超冲在重算时权威校验，失败抛领域异常 → `ROLLBACK`，
   已插入/更新的红票与旧分项全部恢复，查询继续返回旧提交结果（测试中逐字段比对快照相等）。
 - **并发不超冲（两层防护）**：
-  1. 进程内 `threading.RLock` 包住「校验→写入→重算」临界区（FastAPI 同步端点走线程池）；
+  1. 进程内 `threading.RLock` 包住「校验→写入→重算→登记闸门」临界区（FastAPI 同步端点走线程池）；
   2. 每个写事务 `BEGIN IMMEDIATE` 持有 SQLite 写锁 + `busy_timeout=15s`，
-     即使多进程/多连接并发，后到事务也在前者提交后读到最新累计额再判定；
+     即使多进程/多连接并发，后到事务也在前者提交后读到最新累计额与最新登记状态再判定；
      外加 `UNIQUE(blue_no, seq)` 防止同序号并发插入。
+     因此确认清单永远按请求**实际提交时**的重算差异核对，不会基于过期快照放行。
 - **补报期间可查且快照一致**：数据库开 `WAL`，读事务在首次读时固定快照；
-  蓝票详情在**同一个读事务**里读取蓝票、项目、红票、分项并在内存中汇总余额，
-  所以「明细和余额取同一已提交结果」。
+  蓝票详情在**同一个读事务**里读取蓝票、项目、红票、分项与登记并在内存中汇总余额，
+  所以「明细、登记和余额取同一已提交结果」。
+- **沿用 SQLite 数据卷的平滑迁移**：新表用 `CREATE TABLE IF NOT EXISTS` 声明，
+  旧版本数据库文件（含命名卷中的既有数据）在新版本首次启动时自动补建 `booking_registrations`，
+  不删改任何旧表旧数据；已用「旧 schema 建库 → 新版本打开 → 旧数据可读、新功能可用、重启持久」验证。
 
 ---
 
 ## 6. 自测与实测结果
 
-### 自动化测试（pytest，96 项全部通过）
+### 自动化测试（pytest，116 项全部通过）
 
 ```bash
 pip install -r requirements-dev.txt
 python3 -m pytest tests/ -q
-# 96 passed in ~4s
+# 116 passed
 ```
 
 覆盖：
@@ -298,29 +398,43 @@ python3 -m pytest tests/ -q
   三类 409 退回且快照逐字段不变、恰好冲满边界与再超 1 分、
   按红票号更正后下游变化的精确断言、更正超冲回滚、同余 API 场景、
   蓝票明细替换与失败回滚、单红票/列表/404、金额与序号严格整数校验；
+- `tests/test_booking.py`（本次新增，19 项）：登记金额必须与现行拆分相符（409/404/422/upsert/零金额）、
+  登记在红票详情与蓝票快照可见、更正触发差异闸门并精确列出 `changed` 差异、
+  已登记分项未变照常入仓、确认清单数量/金额/多余项不符均退回、空清单与无差异带清单的严格语义、
+  确认后票据+分项+登记同事务更新、补报早票改变下游已登记分项的闸门与确认、
+  蓝票替换产生 `missing` 差异且确认后注销登记、等比替换无差异直接入仓、
+  超冲规则在登记存在时仍优先生效、并发更正按实际提交状态串行核对、并发登记不产生重复、
+  端到端登记不变量（登记额恒等于现行拆分额）；
 - `tests/test_concurrency.py`：24 笔并发（需求合计 120000 > 100000）恰 20 成功 4 超冲；
   10 笔同序号并发恰 1 成功 9 冲突；HTTP(TestClient) 并发同结论；
-  两个独立 `Database` 句柄指向同一文件模拟多连接/多进程，仍不超冲。
+  两个独立 `Database` 句柄指向同一文件模拟多连接/多进程，仍不超冲；
+  以及两个独立句柄并发更正已登记红票时差异闸门/确认更新仍然串行自洽。
 
-### 真实 HTTP 端到端自检（uvicorn + 标准库脚本，39 项全部通过）
+### 真实 HTTP 端到端自检（uvicorn + 标准库脚本，53 项全部通过）
 
 在沙箱内用与容器相同的依赖版本启动 `uvicorn app.main:app`（SQLite 文件库），
 运行 `python3 scripts/selfcheck.py`：
 
 ```
-==== 自检结果: 39 通过, 0 失败 ====
+==== 自检结果: 53 通过, 0 失败 ====
 全部关键场景通过 ✅
 ```
 
-其中包括 24 线程真实 HTTP 并发报送、10 线程同序号竞争，以及第 3 节全部精确数值。
-`bash scripts/demo.sh` 也在全新数据库上完整跑通：10 个 2xx 响应与 3 个预期 409，
-输出数值与手算一致（已核对最终 `GET /api/blue-invoices/BLUE-DEMO-001`
-的三张红票分项与 `[15062, 13179, 9413]` 余额）。
+其中包括 24 线程真实 HTTP 并发报送、10 线程同序号竞争、第 3 节全部精确数值，
+以及晚到红票完整链路：登记/不符拒绝/差异退回/快照不变/确认不符/确认后三表同更新/
+`missing` 移除与登记注销。
+`bash scripts/demo.sh` 也在全新数据库上完整跑通：全部 2xx 响应与预期 409
+（含 `BOOKING_AMOUNT_MISMATCH`、`BOOKING_DIFF_PENDING`、确认后 200）均与手算一致。
 
-> 说明：本沙箱未安装 Docker/Compose 且无 `/var/run/docker.sock`（已在禁用沙箱后复核），
+### SQLite 数据卷迁移实测
+
+用旧版四表 schema 建库并写入蓝票/红票/分项后，以新版本 `Database` 打开同一文件：
+`booking_registrations` 自动补建、旧数据逐字段可读、新登记接口立即可用、重启进程后登记持久。
+
+> 说明：本沙箱未安装 Docker/Compose 且无 `/var/run/docker.sock`，
 > 因此 `docker compose up --build` 这一步未能在本机实际执行；
 > `docker-compose.yml` 已通过 YAML 解析校验，Dockerfile 基于 `python:3.11-slim`，
-> 依赖版本与本地实测环境一致。
+> 依赖版本与本地实测环境一致，且仍挂载同一命名卷 `fin-dw-red-invoice-data`。
 
 ---
 
@@ -330,15 +444,19 @@ python3 -m pytest tests/ -q
 .
 ├── app/
 │   ├── main.py        # FastAPI 应用、路由、统一错误处理、create_app(db)
-│   ├── schemas.py     # Pydantic 模型；金额/序号严格整数分校验
-│   ├── service.py     # 入仓/报送/更正/快照查询、全量重算编排
-│   ├── db.py          # SQLite schema、WAL、写事务/读事务、进程锁
+│   ├── schemas.py     # Pydantic 模型；金额/序号严格整数分校验；确认清单模型
+│   ├── service.py     # 入仓/报送/更正/快照查询、全量重算编排、已入账登记与差异闸门
+│   ├── db.py          # SQLite schema（含 booking_registrations）、WAL、写事务/读事务、进程锁
 │   ├── money.py       # 最大余数拆分纯函数（整数分）
-│   └── errors.py      # 领域错误码 -> HTTP 状态
-├── tests/             # 96 个 pytest 用例（算法/API/并发）
+│   └── errors.py      # 领域错误码 -> HTTP 状态（含 4 个登记相关错误码）
+├── tests/             # 116 个 pytest 用例（算法/API/登记/并发）
+│   ├── test_allocation.py
+│   ├── test_api_flow.py
+│   ├── test_booking.py        # 晚到红票登记/差异/确认（本次新增）
+│   └── test_concurrency.py
 ├── scripts/
-│   ├── selfcheck.py   # 对运行中服务的 39 项断言式端到端自检（标准库）
-│   └── demo.sh        # 可试 curl 请求演示
+│   ├── selfcheck.py   # 对运行中服务的 53 项断言式端到端自检（标准库）
+│   └── demo.sh        # 可试 curl 请求演示（含登记/差异/确认全链路）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .dockerignore
@@ -360,8 +478,19 @@ python3 -m pytest tests/ -q
   建议使用等宽编号（`01`、`02`、`10`）；如确需数值排序可在 `app/money.py` 的排序键中调整。
 - **更正接口仅更正冲减额**（需求明确的更正对象）；红票号、原票号、`seq` 不支持通过 PUT 修改，
   当前也未提供红票删除接口。若后续需要改序号或作废红票，可新增 `DELETE /api/red-invoices/{red_no}`
-  并复用同一套事务内全量重算逻辑。
-- 服务为**单实例**设计（Compose 中一个 uvicorn 进程）；SQLite + 立即事务在多进程下也安全，
-  但未做水平扩展与鉴权/多租户；生产使用建议前置网关与认证，并定期备份 `/data` 卷。
+  并复用同一套事务内全量重算逻辑（作废已登记红票时同样应走差异闸门，把其分项列为 `missing`）。
+- **登记按分项（红票+项目）粒度，且登记额必须等于现行拆分额**：这是需求的硬约束，
+  系统不允许登记一个与拆分不一致的“暂估”金额，数仓侧的调整通过「差异退回 + 确认重报」完成。
+  登记接口为 upsert（同一红票+项目重复登记即更新），暂未提供单独的登记删除接口；
+  移除分项的登记注销只在确认后的重算事务内发生。如需人工注销，可再加
+  `DELETE /api/red-invoices/{red_no}/bookings/{project_no}`。
+- **确认清单为全量且强一致**：必须与本次重算差异在键集合和旧/新金额上完全相符，
+  多报、漏报、报不在差异中的分项、金额对不上都一律退回；这保证财务确认的就是系统算出的那份差异，
+  不会确认错对象。代价是财务需以 409 返回的 `diffs`/`expected_diffs` 为准回填（设计上可直接取用）。
+- **差异比较在单事务内基于内存重算结果完成**：重算先不落库，避免「先删旧分项再发现登记冲突」
+  造成的中间态；所有退回都是纯回滚，磁盘上始终只保留已提交版本。
+- 服务为**单实例**设计（Compose 中一个 uvicorn 进程）；SQLite + 立即事务在多进程下也安全
+  （已用两个独立 `Database` 句柄验证登记闸门），但未做水平扩展与鉴权/多租户；
+  生产使用建议前置网关与认证，并定期备份 `/data` 卷。
 - 未接入真实发票/税务系统，数据通过本 API 入仓；时间戳为 UTC ISO-8601。
 - 本沙箱无 Docker，Compose 启动与镜像构建未在此环境实测（应用本体已用同等依赖原生验证）。

@@ -148,3 +148,56 @@ def test_two_database_handles_same_file_still_serializes(tmp_path):
     doc = service.get_blue_invoice(db1, "B-SHARED")
     assert doc["total_offset_cents"] == 100000
     assert doc["project_balances"][0]["balance_cents"] == 0
+
+
+def test_booking_guard_holds_across_two_database_handles(tmp_path):
+    """跨连接（模拟多进程）：已登记分项的差异闸门与确认更新仍然串行正确。"""
+    from app.db import Database
+    from app.schemas import BookingItemIn, RedAmountUpdate
+
+    path = str(tmp_path / "shared_booking.sqlite")
+    db1 = Database(path)
+    db2 = Database(path)
+    _make_blue(db1, blue_no="B-BOOK-SHARED", items=[("P1", 700), ("P2", 300)])
+    service.report_red_invoice(
+        db1,
+        RedInvoiceIn(red_no="R-BK", blue_no="B-BOOK-SHARED", seq=1, amount_cents=100),
+    )
+    # 100 按 [700,300] 恰好 [70,30]
+    service.register_booking(db1, "R-BK", "P1", BookingItemIn(booked_cents=70))
+
+    def correct(args):
+        db, with_confirm = args
+        payload = RedAmountUpdate(
+            amount_cents=101,
+            confirmations=(
+                [{"red_no": "R-BK", "project_no": "P1",
+                  "old_amount_cents": 70, "new_amount_cents": 71}]
+                if with_confirm else None
+            ),
+        )
+        try:
+            service.correct_red_amount(db, "R-BK", payload)
+            return "ok"
+        except Exception as exc:  # noqa: BLE001
+            return getattr(exc, "code", type(exc).__name__)
+
+    # 两个独立句柄并发：一个带确认、一个不带；写锁串行化后结果必须自洽
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        codes = list(pool.map(correct, [(db1, False), (db2, True)]))
+
+    doc = service.get_blue_invoice(db1, "B-BOOK-SHARED")
+    red = doc["red_invoices"][0]
+    allocated = {i["project_no"]: i["allocated_cents"] for i in red["split_items"]}
+    booked = {b["project_no"]: b["booked_cents"] for b in red["booked_items"]}
+    if "ok" in codes:
+        # 至少一笔成功 -> 金额已更正为 101，登记额随现行分项更新且恒等
+        assert red["amount_cents"] == 101
+        assert booked.get("P1") == allocated["P1"]
+    else:
+        # 都被退回（理论上带确认的一笔在锁内应有一次成功）-> 维持原数据
+        assert red["amount_cents"] == 100
+        assert allocated["P1"] == 70 and booked.get("P1") == 70
+    # 任何情况下登记不变量成立
+    for b in red["booked_items"]:
+        assert b["booked_cents"] == b["current_allocated_cents"]

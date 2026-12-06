@@ -54,9 +54,23 @@ CREATE TABLE IF NOT EXISTS red_allocations (
     PRIMARY KEY (red_no, project_no)
 );
 
+-- 数仓已入账登记：按红票号 + 项目号登记已入账冲减额（整数分，允许为 0）。
+-- 登记额必须与登记时点的现行 red_allocations.allocated_cents 相符（服务层校验）；
+-- 重算改变已登记分项时先退回，财务确认后才随新分项一起更新/注销。
+CREATE TABLE IF NOT EXISTS booking_registrations (
+    red_no        TEXT NOT NULL REFERENCES red_invoices(red_no) ON DELETE CASCADE,
+    blue_no       TEXT NOT NULL REFERENCES blue_invoices(blue_no) ON DELETE CASCADE,
+    project_no    TEXT NOT NULL,
+    booked_cents  INTEGER NOT NULL CHECK (booked_cents >= 0),
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (red_no, project_no)
+);
+
 CREATE INDEX IF NOT EXISTS idx_blue_items_blue ON blue_items(blue_no, item_sort);
 CREATE INDEX IF NOT EXISTS idx_red_blue_seq ON red_invoices(blue_no, seq, red_no);
 CREATE INDEX IF NOT EXISTS idx_alloc_blue_red ON red_allocations(blue_no, red_no, item_sort);
+CREATE INDEX IF NOT EXISTS idx_booking_blue ON booking_registrations(blue_no, red_no, project_no);
 """
 
 

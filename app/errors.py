@@ -127,3 +127,78 @@ class CumulativeOffsetExceeded(DomainError):
 class ConstraintConflict(DomainError):
     code = "CONSTRAINT_CONFLICT"
     status_code = 409
+
+
+class BookingItemNotFound(DomainError):
+    code = "BOOKING_ITEM_NOT_FOUND"
+    status_code = 404
+
+    def __init__(self, red_no: str, project_no: str):
+        super().__init__(
+            f"红票 {red_no} 的现行拆分明细中不存在项目 {project_no}，无法登记",
+            {"red_no": red_no, "project_no": project_no},
+        )
+
+
+class BookingAmountMismatch(DomainError):
+    code = "BOOKING_AMOUNT_MISMATCH"
+    status_code = 409
+
+    def __init__(self, red_no: str, project_no: str, booked_cents: int, current_cents: int):
+        super().__init__(
+            (
+                f"登记的已入账冲减额 {booked_cents} 分与红票 {red_no} 项目 {project_no} "
+                f"的现行拆分额 {current_cents} 分不符"
+            ),
+            {
+                "red_no": red_no,
+                "project_no": project_no,
+                "booked_cents": booked_cents,
+                "current_allocated_cents": current_cents,
+            },
+        )
+
+
+class BookingDiffPending(DomainError):
+    """重算将改变已入账登记分项：整体退回，并给出需财务确认的差异清单。"""
+
+    code = "BOOKING_DIFF_PENDING"
+    status_code = 409
+
+    def __init__(self, blue_no: str, diffs: list[dict[str, Any]]):
+        super().__init__(
+            (
+                f"本次重算将改变蓝票 {blue_no} 下 {len(diffs)} 个已入账登记分项，"
+                "请求已整体退回且未生效；请核对差异清单后带 confirmations 重报"
+            ),
+            {
+                "blue_no": blue_no,
+                "diff_count": len(diffs),
+                "diffs": diffs,
+            },
+        )
+
+
+class ConfirmationMismatch(DomainError):
+    """确认清单与本次重算的实际差异不完全相符：拒绝并回滚，附权威差异清单。"""
+
+    code = "CONFIRMATION_MISMATCH"
+    status_code = 409
+
+    def __init__(
+        self,
+        blue_no: str,
+        reason: str,
+        expected_diffs: list[dict[str, Any]],
+        submitted_count: int,
+    ):
+        super().__init__(
+            f"确认清单与本次重算差异不符：{reason}；请求已退回且未生效",
+            {
+                "blue_no": blue_no,
+                "reason": reason,
+                "submitted_count": submitted_count,
+                "expected_diff_count": len(expected_diffs),
+                "expected_diffs": expected_diffs,
+            },
+        )

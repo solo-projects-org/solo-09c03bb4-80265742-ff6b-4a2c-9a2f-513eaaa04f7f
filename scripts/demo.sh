@@ -99,5 +99,33 @@ request GET /api/blue-invoices/BLUE-DEMO-001
 request GET /api/blue-invoices
 request GET /api/red-invoices/RED-DEMO-002
 
+# 10) 晚到红票：登记数仓已入账冲减额（金额须与现行拆分额相符）
+#  当前（步骤 7 更正后）RED-DEMO-001 拆分为 P01=4938, P02=4321, P03=3087
+request PUT /api/red-invoices/RED-DEMO-001/bookings/P01 '{"booked_cents": 4938}'
+request PUT /api/red-invoices/RED-DEMO-001/bookings/P02 '{"booked_cents": 4321}'
+
+# 11) 登记额与现行拆分不符 -> 409 BOOKING_AMOUNT_MISMATCH，不写入
+request PUT /api/red-invoices/RED-DEMO-001/bookings/P03 '{"booked_cents": 9999}'
+
+# 12) 查询已入账登记
+request GET /api/red-invoices/RED-DEMO-001/bookings
+
+# 13) 再次更正金额（12346 -> 12347），重算将改变已登记的 P01/P02
+#     -> 409 BOOKING_DIFF_PENDING，整体退回并列出红票号/项目号/旧新金额
+request PUT /api/red-invoices/RED-DEMO-001 '{"amount_cents": 12347}'
+
+# 14) 财务用第 13 步返回的 diffs 作为 confirmations 重报（清单须与差异完全相符）
+#     本演示数据下确定性重算差异只有 P01 4938->4939；实际使用时直接取用 409 的 details.diffs 即可
+request PUT /api/red-invoices/RED-DEMO-001 '{
+  "amount_cents": 12347,
+  "confirmations": [
+    {"red_no": "RED-DEMO-001", "project_no": "P01", "old_amount_cents": 4938, "new_amount_cents": 4939}
+  ]
+}'
+
+# 15) 确认后查询：票据金额、拆分明细、登记额已一起更新
+request GET /api/red-invoices/RED-DEMO-001/bookings
+request GET /api/blue-invoices/BLUE-DEMO-001
+
 echo
 echo "演示完成。可运行 python3 scripts/selfcheck.py $BASE_URL 做断言式自检。"

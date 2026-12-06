@@ -22,6 +22,8 @@ from .schemas import (
     BlueInvoiceOut,
     BlueItemsUpdate,
     BlueSummaryOut,
+    BookingItemIn,
+    BookingListOut,
     HealthOut,
     RedAmountUpdate,
     RedDetailOut,
@@ -41,9 +43,13 @@ def create_app(db: Database | None = None) -> FastAPI:
             "先录蓝票项目金额（整数分），再按原票号报送红票（红票号、开票序号、冲减额正数）。\n\n"
             "系统按开票序号顺序，以各项目剩余金额为权重拆分每张红票：先向下取整，"
             "差额按余数降序、同余按项目号升序每项补一分。支持补录早开红票与按红票号更正金额，"
-            "序号冲突或累计超冲整体退回且不影响已提交数据；并发报送由写事务串行化保证不超冲。"
+            "序号冲突或累计超冲整体退回且不影响已提交数据；并发报送由写事务串行化保证不超冲。\n\n"
+            "晚到红票场景：可按红票号+项目号登记数仓已入账冲减额（须与现行拆分额相符）。"
+            "重算若改变已登记分项，先整体退回并列出差异（红票号/项目号/旧新金额，移除标 missing）；"
+            "财务带与差异完全相符的 confirmations 清单重报，票据、拆分明细与登记额才一起更新，"
+            "移除分项同步注销登记。"
         ),
-        version="1.0.0",
+        version="1.1.0",
     )
     app.state.db = db or Database(DEFAULT_DB_PATH)
 
@@ -169,10 +175,35 @@ def create_app(db: Database | None = None) -> FastAPI:
         "/api/red-invoices/{red_no}",
         response_model=RedDetailOut,
         tags=["red-invoice"],
-        summary="查询单张红票的项目拆分明细",
+        summary="查询单张红票的项目拆分明细与已入账登记",
     )
     def get_red(red_no: str, db: Database = Depends(get_db)) -> dict:
         return service.get_red_invoice(db, red_no)
+
+    # ---------------- 已入账登记（数仓侧） ----------------
+
+    @app.put(
+        "/api/red-invoices/{red_no}/bookings/{project_no}",
+        response_model=BookingListOut,
+        tags=["booking"],
+        summary="按红票号+项目号登记已入账冲减额（金额须与现行拆分额相符）",
+    )
+    def put_booking(
+        red_no: str,
+        project_no: str,
+        payload: BookingItemIn,
+        db: Database = Depends(get_db),
+    ) -> dict:
+        return service.register_booking(db, red_no, project_no, payload)
+
+    @app.get(
+        "/api/red-invoices/{red_no}/bookings",
+        response_model=BookingListOut,
+        tags=["booking"],
+        summary="查询单张红票的全部已入账登记分项",
+    )
+    def get_bookings(red_no: str, db: Database = Depends(get_db)) -> dict:
+        return service.list_bookings(db, red_no)
 
     return app
 

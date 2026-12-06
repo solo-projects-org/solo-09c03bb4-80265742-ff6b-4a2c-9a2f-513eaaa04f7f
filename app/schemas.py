@@ -56,6 +56,10 @@ class BlueInvoiceIn(BaseModel):
 
 class BlueItemsUpdate(BaseModel):
     items: list[BlueItemIn] = Field(min_length=1)
+    confirmations: list[AllocationDiffIn] | None = Field(
+        default=None,
+        description="已入账登记分项被重算改变时的财务确认清单，须与返回的差异清单完全相符",
+    )
 
 
 class RedInvoiceIn(BaseModel):
@@ -63,10 +67,36 @@ class RedInvoiceIn(BaseModel):
     blue_no: Code = Field(max_length=64, description="原蓝票号")
     seq: Seq = Field(ge=1, le=1_000_000_000, description="该原票下的开票序号，同蓝票内唯一")
     amount_cents: Cents = Field(gt=0, description="冲减额，整数分，填正数")
+    confirmations: list[AllocationDiffIn] | None = Field(
+        default=None,
+        description="已入账登记分项被重算改变时的财务确认清单，须与返回的差异清单完全相符",
+    )
+
+
+class AllocationDiffIn(BaseModel):
+    """确认清单项：结构与服务端 409 返回的 diffs 逐项一致。"""
+
+    red_no: Code = Field(max_length=64)
+    project_no: Code = Field(max_length=64)
+    old_amount_cents: Cents = Field(ge=0, description="重算前已登记/已入仓的金额")
+    new_amount_cents: Cents | None = Field(
+        default=None,
+        description="重算后的新金额；分项被移除（missing）时为 null",
+    )
 
 
 class RedAmountUpdate(BaseModel):
     amount_cents: Cents = Field(gt=0, description="更正后的红票冲减额，整数分，正数")
+    confirmations: list[AllocationDiffIn] | None = Field(
+        default=None,
+        description="已入账登记分项被重算改变时的财务确认清单，须与返回的差异清单完全相符",
+    )
+
+
+class BookingItemIn(BaseModel):
+    booked_cents: Cents = Field(
+        ge=0, description="数仓已入账冲减额，整数分；必须与该红票该项目现行拆分额相符"
+    )
 
 
 # ---------------- 响应模型 ----------------
@@ -89,6 +119,9 @@ class RedInvoiceOut(BaseModel):
     updated_at: str
     split_items: list[SplitItemOut]
     split_total_cents: int
+    booked_items: list["BookingItemOut"] = Field(
+        default_factory=list, description="数仓已入账登记分项（按项目号升序）"
+    )
 
 
 class ProjectBalanceOut(BaseModel):
@@ -136,6 +169,32 @@ class RedDetailOut(BaseModel):
     updated_at: str
     split_items: list[SplitItemOut]
     split_total_cents: int
+    booked_items: list["BookingItemOut"] = Field(default_factory=list)
+
+
+class BookingItemOut(BaseModel):
+    red_no: str
+    project_no: str
+    booked_cents: int = Field(description="已入账登记冲减额")
+    current_allocated_cents: int = Field(description="登记/查询时点的现行拆分额")
+    created_at: str
+    updated_at: str
+
+
+class BookingListOut(BaseModel):
+    red_no: str
+    blue_no: str
+    booked_items: list[BookingItemOut]
+
+
+class AllocationDiffOut(BaseModel):
+    red_no: str
+    project_no: str
+    old_amount_cents: int = Field(description="重算前已登记的金额（即旧入仓额）")
+    new_amount_cents: int | None = Field(
+        description="重算后的新金额；为 null 且 status=missing 表示该分项已被移除"
+    )
+    status: str = Field(description="changed=金额变更；missing=分项移除，登记将注销")
 
 
 class HealthOut(BaseModel):
